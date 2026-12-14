@@ -4,13 +4,11 @@ import time
 import subprocess
 import threading
 import logging
-from typing import Any
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from power_opt.config import Config
 from power_opt.actuator import Actuator
 from power_opt.platform import get_platform_interface
-from power_opt.types import PowerProfile, CpuGovernor
 
 logger = logging.getLogger(__name__)
 
@@ -96,14 +94,22 @@ class BenchmarkRunner:
 
         start_time = time.time()
         if scenario.command:
-            proc = subprocess.Popen(scenario.command)
+            try:
+                proc = subprocess.Popen(scenario.command)
+            except OSError as error:
+                self._running = False
+                logger.error(f"Cannot run {scenario.command[0]}: {error}")
+                return BenchmarkMetrics()
             while time.time() - start_time < scenario.duration_sec:
                 if proc.poll() is not None:
                     break
                 time.sleep(1.0)
             if proc.poll() is None:
                 proc.terminate()
-                proc.wait(timeout=5)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
         else:
             time.sleep(scenario.duration_sec)
 
@@ -121,14 +127,13 @@ class BenchmarkRunner:
             try:
                 cpu = self.platform.get_cpu_info()
                 gpu = self.platform.get_gpu_info()
-                battery = self.platform.get_battery_info()
 
                 self._samples.append({
                     "timestamp": time.time(),
                     "cpu_power": cpu.package_power_w,
                     "gpu_power": gpu.power_w,
                     "cpu_temp": cpu.temp_c,
-                    "cpu_load": psutil_cpu_load(),
+                    "cpu_load": cpu.load_pct,
                     "gpu_load": gpu.load_pct,
                 })
             except Exception as e:
@@ -155,11 +160,6 @@ class BenchmarkRunner:
             duration_sec=self._samples[-1]["timestamp"] - self._samples[0]["timestamp"] if len(self._samples) > 1 else 0,
             samples_count=len(self._samples),
         )
-
-
-def psutil_cpu_load() -> float:
-    import psutil
-    return psutil.cpu_percent(interval=0.05)
 
 
 def console_print(msg: str) -> None:

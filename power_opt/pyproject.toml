@@ -8,7 +8,6 @@ license = {text = "MIT"}
 authors = [{name = "Power Opt Team"}]
 dependencies = [
     "psutil>=5.9.0",
-    "psutil-windows>=0.1.0; sys_platform == 'win32'",
     "wmi>=1.5.1; sys_platform == 'win32'",
     "pywin32>=306; sys_platform == 'win32'",
     "lightgbm>=4.3.0",
@@ -16,13 +15,13 @@ dependencies = [
     "pandas>=2.0.0",
     "scikit-learn>=1.3.0",
     "joblib>=1.3.0",
-    "tomli>=2.0.0; python_version < '3.11'",
-    "tomli-w>=1.0.0",
     "pydantic>=2.4.0",
-    "pyyaml>=6.0",
     "rich>=13.0.0",
     "typer>=0.9.0",
 ]
+[project.scripts]
+power-opt = "power_opt.cli:app"
+
 [project.optional-dependencies]
 dev = [
     "pytest>=7.4.0",
@@ -43,6 +42,8 @@ include = ["power_opt*"]
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+
+[tool.ruff.lint]
 select = ["E", "F", "I", "N", "W", "UP", "B", "C4", "SIM", "T20"]
 ignore = ["S101", "S113"]
 
@@ -62,6 +63,3 @@ testpaths = ["tests"]
 python_files = ["test_*.py"]
 python_functions = ["test_*"]
 addopts = "-v --tb=short"
-
-[tool.typer]
-rich_help_panel = "rich"

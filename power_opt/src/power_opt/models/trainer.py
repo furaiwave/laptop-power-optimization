@@ -1,17 +1,15 @@
 from __future__ import annotations
 
-import joblib
 import numpy as np
 import logging
 from pathlib import Path
-from typing import Any
 
 import lightgbm as lgb
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import mean_absolute_error, r2_score
 
 from power_opt.storage import Storage
-from power_opt.types import EpisodeLog
+from power_opt.types import EpisodeLog, PowerProfile
 from power_opt.models.predictor import PowerPredictor
 from power_opt.config import CONFIG
 
@@ -26,7 +24,11 @@ class ModelTrainer:
 
     def train(self, min_episodes: int | None = None) -> bool:
         min_episodes = min_episodes or CONFIG.ml.min_episodes_for_training
-        episodes = self.storage.get_episodes_for_training()
+        # the newest episodes describe the machine as it is now
+        episodes = self.storage.get_episodes_for_training(limit=max(min_episodes * 2, 2000))
+        # rows must have equal length to form a matrix
+        size = max((len(e.context_features) for e in episodes), default=0)
+        episodes = [e for e in episodes if size and len(e.context_features) == size]
 
         if len(episodes) < min_episodes:
             logger.warning(f"Not enough episodes: {len(episodes)} < {min_episodes}")
@@ -54,8 +56,6 @@ class ModelTrainer:
             "bagging_fraction": 0.8,
             "bagging_freq": 5,
             "verbose": -1,
-            "n_estimators": 200,
-            "early_stopping_rounds": 20,
         }
 
         logger.info("Training power model...")
@@ -75,11 +75,15 @@ class ModelTrainer:
         predictor.model_temp = model_temp
         predictor.feature_names = feature_names
         predictor._is_ready = True
+        scores = [
+            self._log_metrics(model_power, X_val, y_p_val, "power"),
+            self._log_metrics(model_perf, X_val, y_f_val, "perf"),
+            self._log_metrics(model_temp, X_val, y_t_val, "temp"),
+        ]
+        # temperature is often unavailable (constant), which says nothing about model quality
+        usable = [r for r, y in zip(scores, (y_p_val, y_f_val, y_t_val)) if np.ptp(y) > 0]
+        predictor.confidence = max(0.0, min(usable)) if usable else 0.0
         predictor.save()
-
-        self._log_metrics(model_power, X_val, y_p_val, "power")
-        self._log_metrics(model_perf, X_val, y_f_val, "perf")
-        self._log_metrics(model_temp, X_val, y_t_val, "temp")
 
         logger.info("Training complete")
         return True
@@ -153,46 +157,24 @@ class ModelTrainer:
         model = lgb.train(
             params,
             train_data,
+            num_boost_round=200,
             valid_sets=[val_data],
             callbacks=[lgb.early_stopping(20), lgb.log_evaluation(0)],
         )
         return model
 
-    def _log_metrics(self, model: lgb.Booster, X_val: np.ndarray, y_val: np.ndarray, name: str) -> None:
+    def _log_metrics(self, model: lgb.Booster, X_val: np.ndarray, y_val: np.ndarray, name: str) -> float:
         y_pred = model.predict(X_val, num_iteration=model.best_iteration)
         mae = mean_absolute_error(y_val, y_pred)
         r2 = r2_score(y_val, y_pred)
         logger.info(f"{name} model: MAE={mae:.4f}, R2={r2:.4f}")
+        return float(r2)
 
     def retrain_incremental(self, predictor: PowerPredictor) -> bool:
-        episodes = self.storage.get_episodes_for_training(limit=CONFIG.ml.min_episodes_for_training * 2)
-        if len(episodes) < CONFIG.ml.min_episodes_for_training:
+        """Periodic retraining on recent episodes; the running predictor picks up the result.
+
+        A full retrain, because continuing the old boosters would grow them without limit.
+        """
+        if not self.train():
             return False
-
-        X, y_power, y_perf, y_temp = self._prepare_data(episodes)
-
-        if predictor.model_power is None:
-            return self.train()
-
-        try:
-            predictor.model_power = lgb.train(
-                {"objective": "regression", "metric": "mae", "verbose": -1},
-                lgb.Dataset(X, label=y_power),
-                init_model=predictor.model_power,
-            )
-            predictor.model_perf = lgb.train(
-                {"objective": "regression", "metric": "mae", "verbose": -1},
-                lgb.Dataset(X, label=y_perf),
-                init_model=predictor.model_perf,
-            )
-            predictor.model_temp = lgb.train(
-                {"objective": "regression", "metric": "mae", "verbose": -1},
-                lgb.Dataset(X, label=y_temp),
-                init_model=predictor.model_temp,
-            )
-            predictor.save()
-            logger.info("Incremental retrain complete")
-            return True
-        except Exception as e:
-            logger.error(f"Incremental retrain failed: {e}")
-            return False
+        return predictor.load()

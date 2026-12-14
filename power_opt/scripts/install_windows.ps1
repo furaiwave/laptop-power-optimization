@@ -1,66 +1,55 @@
 # PowerOpt Windows Installation Script
-# Run as Administrator
-
-Set-StrictMode -Version Latest
-$ErrorActionPreference = "Stop"
-
-Write-Host "Installing PowerOpt dependencies..." -ForegroundColor Green
-
-# Check for Python
-if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
-    Write-Host "Python not found. Installing via winget..." -ForegroundColor Yellow
-    winget install Python.Python.3.11
-}
-
-# Check for required tools
-$tools = @("nvidia-smi", "powercfg")
-foreach ($tool in $tools) {
-    if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
-        Write-Warning "$tool not found in PATH"
-    }
-}
-
-# Create virtual environment
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-pip install -e ".[dev]"
-
-# Check for Intel undervolt tool (optional)
-if (-not (Get-Command intel-undervolt -ErrorAction SilentlyContinue)) {
-    Write-Host "Intel undervolt tool not found. CPU voltage control will be limited." -ForegroundColor Yellow
-}
-
-# Create Windows service (requires admin)
-Write-Host "To install as Windows service, run:" -ForegroundColor Cyan
-Write-Host "  sc create PowerOpt binPath= \"$(Get-Location)\.venv\Scripts\python.exe -m power_opt.cli start --foreground\" start= auto" -ForegroundColor Cyan
-Write-Host "  sc description PowerOpt \"ML-based laptop power optimization daemon\"" -ForegroundColor Cyan
-
-Write-Host "`nInstallation complete!" -ForegroundColor Green
-Write-Host "Activate environment: .\.venv\Scripts\Activate.ps1" -ForegroundColor Cyan
-Write-Host "Run daemon: power-opt start --foreground" -ForegroundColor Cyan
-Write-Host "Install service (Admin): .\scripts\install_windows.ps1 -InstallService" -ForegroundColor Cyan
-
+# Run from the power_opt directory. -InstallService needs an Administrator PowerShell.
 param(
     [switch]$InstallService
 )
 
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
 if ($InstallService) {
-    if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        Write-Error "Service installation requires Administrator privileges. Re-run as Admin."
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $admin = [Security.Principal.WindowsBuiltInRole]::Administrator
+    if (-not ([Security.Principal.WindowsPrincipal]$identity).IsInRole($admin)) {
+        Write-Error "Installing the background task requires Administrator privileges."
         exit 1
     }
 
-    $pythonPath = Resolve-Path ".\.venv\Scripts\python.exe"
-    $scriptPath = Resolve-Path ".\src\power_opt\__main__.py"
-
-    $serviceName = "PowerOpt"
-    $binPath = "`"$pythonPath`" -m power_opt.cli start --foreground"
-
-    Write-Host "Creating Windows service..." -ForegroundColor Green
-    sc.exe create $serviceName binPath= $binPath start= auto
-    sc.exe description $serviceName "ML-based laptop power optimization daemon"
-    sc.exe start $serviceName
-
-    Write-Host "Service installed and started." -ForegroundColor Green
+    # A Python script cannot be a Windows service (sc.exe would fail with error 1053),
+    # so it is started by the Task Scheduler instead.
+    $python = (Resolve-Path ".\.venv\Scripts\pythonw.exe").Path
+    $action = New-ScheduledTaskAction -Execute $python -Argument "-m power_opt.cli start" `
+        -WorkingDirectory (Get-Location).Path
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
+    $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+    Register-ScheduledTask -TaskName "PowerOpt" -Action $action -Trigger $trigger `
+        -Principal $principal -Settings $settings -Force | Out-Null
+    Start-ScheduledTask -TaskName "PowerOpt"
+    Write-Host "Task PowerOpt registered and started." -ForegroundColor Green
+    exit 0
 }
+
+Write-Host "Installing PowerOpt dependencies..." -ForegroundColor Green
+
+if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
+    Write-Error "Python 3.11+ not found. Install it (winget install Python.Python.3.11), open a new terminal and run this script again."
+    exit 1
+}
+if (-not (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) {
+    Write-Host "nvidia-smi not found: GPU limits will be skipped."
+}
+
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "pip install failed"
+    exit 1
+}
+
+Write-Host "`nInstallation complete!" -ForegroundColor Green
+Write-Host "Activate environment: .\.venv\Scripts\Activate.ps1" -ForegroundColor Cyan
+Write-Host "Run daemon (Administrator): power-opt start" -ForegroundColor Cyan
+Write-Host "Start at logon (Administrator): .\scripts\install_windows.ps1 -InstallService" -ForegroundColor Cyan

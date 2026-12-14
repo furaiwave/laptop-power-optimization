@@ -3,12 +3,12 @@ from __future__ import annotations
 import random
 import time
 import logging
-from typing import Any
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from power_opt.types import PowerProfile, EpisodeLog, TelemetrySample
 from power_opt.config import CONFIG
 from power_opt.decision import DecisionEngine
+from power_opt.storage import Storage
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +28,7 @@ class ExplorationPolicy:
         self._profile_start_time = 0.0
         self._episode_samples: list[TelemetrySample] = []
         self._in_episode = False
+        self._context: dict[str, float] = {}
 
     def select_profile(self) -> PowerProfile:
         if random.random() < self.config.rate:
@@ -59,6 +60,8 @@ class ExplorationPolicy:
         self._profile_start_time = time.time()
         self._episode_samples = []
         self._in_episode = True
+        # the situation the profile was chosen in, not the one it produced
+        self._context = self.decision_engine.feature_window.get_features()
         logger.info(f"Started exploration episode with profile: {profile.governor.value}")
 
     def add_sample(self, sample: TelemetrySample) -> None:
@@ -83,11 +86,10 @@ class ExplorationPolicy:
             return None
 
         outcomes = self._compute_outcomes()
-        features = self._compute_features()
 
         episode = EpisodeLog(
             profile=self._current_profile,
-            context_features=features,
+            context_features=self._context,
             outcomes=outcomes,
             timestamp=self._profile_start_time,
             duration_sec=elapsed,
@@ -107,7 +109,11 @@ class ExplorationPolicy:
             return {"avg_power_w": 0.0, "performance_score": 0.5, "avg_cpu_temp": 50.0, "max_cpu_temp": 50.0}
 
         samples = self._episode_samples
-        avg_power = sum(s.cpu_package_power_w + s.gpu_power_w for s in samples) / len(samples)
+        # on battery the discharge rate measures the whole machine; Windows has no CPU counter
+        if all(s.power_source.value == "battery" and s.battery_power_w > 0 for s in samples):
+            avg_power = sum(s.battery_power_w for s in samples) / len(samples)
+        else:
+            avg_power = sum(s.cpu_package_power_w + s.gpu_power_w for s in samples) / len(samples)
         avg_temp = sum(s.cpu_temp_c for s in samples) / len(samples)
         max_temp = max(s.cpu_temp_c for s in samples)
 
@@ -134,13 +140,6 @@ class ExplorationPolicy:
         avg_freq_ratio = sum(freq_ratios) / len(freq_ratios) if freq_ratios else 0.5
 
         return min(1.0, (avg_load / 100.0) * 0.5 + avg_freq_ratio * 0.5)
-
-    def _compute_features(self) -> dict[str, float]:
-        if not self._episode_samples:
-            return {}
-
-        window = self.decision_engine.feature_window
-        return window.get_features()
 
 
 class EpisodeLogger:

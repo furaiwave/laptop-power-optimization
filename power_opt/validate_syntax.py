@@ -18,7 +18,7 @@ def validate_file(filepath: Path) -> tuple[bool, str]:
 
 def main():
     root = Path(__file__).parent
-    python_files = list(root.rglob("*.py"))
+    python_files = [p for p in root.rglob("*.py") if ".venv" not in p.parts]
     
     print(f"Validating {len(python_files)} Python files...\n")
     

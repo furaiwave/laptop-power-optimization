@@ -3,7 +3,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Literal
+from typing import Any
 from pydantic import BaseModel, Field, ConfigDict
 
 
@@ -182,3 +182,5 @@ class SystemSnapshot:
     brightness_pct: int
     fan_curve: list[tuple[int, int]]
     enabled_services: list[str]
+    # raw values the platform needs to restore the exact previous settings
+    platform_state: dict[str, Any] = field(default_factory=dict)

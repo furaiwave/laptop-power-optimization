@@ -1,362 +1,300 @@
 from __future__ import annotations
 
+import logging
 import subprocess
 import time
-import os
-import glob
-import psutil
-from typing import Any
 from pathlib import Path
 
+import psutil
+
 from power_opt.platform import (
-    PlatformInterface,
-    CpuInfo,
-    GpuInfo,
     BatteryInfo,
+    CpuInfo,
     DisplayInfo,
+    GpuInfo,
+    PlatformInterface,
 )
-from power_opt.types import (
-    Platform,
-    PowerProfile,
-    ApplyResult,
-    SystemSnapshot,
-    CpuGovernor,
+from power_opt.types import CpuGovernor, Platform, SystemSnapshot
+
+logger = logging.getLogger(__name__)
+
+# the first one the driver offers is used; intel_pstate only has powersave and performance
+GOVERNORS = {
+    CpuGovernor.POWERSAVE: ("powersave", "conservative", "schedutil"),
+    CpuGovernor.BALANCED: ("schedutil", "ondemand", "powersave"),
+    CpuGovernor.PERFORMANCE: ("performance",),
+}
+# cpufreq files a snapshot restores, in an order the kernel accepts
+CPU_FILES = (
+    "scaling_governor",
+    "scaling_max_freq",
+    "scaling_min_freq",
+    "energy_performance_preference",
 )
+
+
+def _read(path: Path) -> str | None:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return None
+
+
+def _read_int(path: Path) -> int | None:
+    value = _read(path)
+    try:
+        return int(value) if value is not None else None
+    except ValueError:
+        return None
 
 
 class LinuxPlatform(PlatformInterface):
-    def __init__(self):
-        self._last_disk_io = psutil.disk_io_counters()
-        self._last_net_io = psutil.net_io_counters()
-        self._last_time = time.time()
-        self._cpu_path = Path("/sys/devices/system/cpu")
-        self._thermal_path = Path("/sys/class/thermal")
-        self._power_supply_path = Path("/sys/class/power_supply")
-        self._backlight_path = self._find_backlight()
-        self._has_nvidia = self._check_nvidia()
-        self._has_amdgpu = self._check_amdgpu()
+    def __init__(self, sys_root: str | Path = "/sys"):
+        super().__init__()
+        sys_path = Path(sys_root)
+        self._cpu_path = sys_path / "devices/system/cpu"
+        self._thermal_path = sys_path / "class/thermal"
+        self._power_supply_path = sys_path / "class/power_supply"
+        self._powercap_path = sys_path / "class/powercap"
+        self._drm_path = sys_path / "class/drm"
+        self._backlight_path = next(iter(sorted((sys_path / "class/backlight").glob("*"))), None)
+        self._last_energy: tuple[float, int] | None = None
+        self._stopped_services: list[str] = []
 
     @property
     def platform(self) -> Platform:
         return Platform.LINUX
 
-    def _find_backlight(self) -> Path | None:
-        for path in Path("/sys/class/backlight").glob("*"):
-            if path.is_dir():
-                return path
-        return None
+    def _policies(self) -> list[Path]:
+        return [
+            path / "cpufreq"
+            for path in sorted(self._cpu_path.glob("cpu[0-9]*"))
+            if (path / "cpufreq").is_dir()
+        ]
 
-    def _check_nvidia(self) -> bool:
-        return Path("/usr/bin/nvidia-smi").exists()
-
-    def _check_amdgpu(self) -> bool:
-        return any(Path("/sys/class/drm").glob("card*/device/pp_od_clk_voltage"))
-
-    def _read_cpu_freq(self, cpu: int, name: str) -> float:
-        path = self._cpu_path / f"cpu{cpu}" / "cpufreq" / f"scaling_{name}_freq"
-        try:
-            return float(path.read_text().strip()) / 1000.0
-        except Exception:
-            return 0.0
-
-    def _read_cpu_governor(self, cpu: int) -> str:
-        path = self._cpu_path / f"cpu{cpu}" / "cpufreq" / "scaling_governor"
-        try:
-            return path.read_text().strip()
-        except Exception:
-            return "unknown"
-
-    def _read_cpu_temp(self) -> float:
-        for zone in self._thermal_path.glob("thermal_zone*"):
-            try:
-                temp = int((zone / "temp").read_text().strip())
-                if temp > 0:
-                    return temp / 1000.0
-            except Exception:
+    def _cpu_temp(self) -> float:
+        fallback = 0.0
+        for zone in sorted(self._thermal_path.glob("thermal_zone*")):
+            temp = _read_int(zone / "temp")
+            if temp is None or temp <= 0:
                 continue
-        return 0.0
+            kind = _read(zone / "type") or ""
+            if any(name in kind for name in ("x86_pkg_temp", "coretemp", "k10temp", "cpu")):
+                return temp / 1000.0
+            fallback = fallback or temp / 1000.0
+        return fallback
 
-    def _read_rapl_power(self) -> float:
-        for pkg in Path("/sys/class/powercap").glob("intel-rapl:*"):
-            try:
-                name = (pkg / "name").read_text().strip()
-                if "package" in name.lower():
-                    energy = int((pkg / "energy_uj").read_text().strip())
-                    return energy / 1_000_000.0
-            except Exception:
+    def _package_power(self) -> float:
+        """RAPL reports consumed energy, so power is its change over time."""
+        for package in sorted(self._powercap_path.glob("intel-rapl:*")):
+            if "package" not in (_read(package / "name") or ""):
                 continue
+            energy = _read_int(package / "energy_uj")
+            if energy is None:
+                continue
+            now = time.monotonic()
+            previous, self._last_energy = self._last_energy, (now, energy)
+            if previous and now > previous[0] and energy >= previous[1]:
+                return (energy - previous[1]) / 1_000_000.0 / (now - previous[0])
         return 0.0
 
     def get_cpu_info(self) -> CpuInfo:
         freq = psutil.cpu_freq()
         load = psutil.cpu_percent(interval=0.1)
+        cpufreq = self._cpu_path / "cpu0/cpufreq"
 
-        gov = self._read_cpu_governor(0)
-        if "powersave" in gov:
-            governor = "powersave"
-        elif "performance" in gov:
-            governor = "performance"
-        else:
-            governor = "balanced"
+        gov = _read(cpufreq / "scaling_governor") or ""
+        governor = gov if gov in ("powersave", "performance") else "balanced"
 
         return CpuInfo(
             current_freq_mhz=freq.current if freq else 0.0,
-            min_freq_mhz=self._read_cpu_freq(0, "min"),
-            max_freq_mhz=self._read_cpu_freq(0, "max"),
+            min_freq_mhz=(_read_int(cpufreq / "scaling_min_freq") or 0) / 1000.0,
+            max_freq_mhz=(_read_int(cpufreq / "cpuinfo_max_freq") or 0) / 1000.0,
             governor=governor,
             epp=50,
             no_turbo=False,
-            temp_c=self._read_cpu_temp(),
-            package_power_w=self._read_rapl_power(),
+            temp_c=self._cpu_temp(),
+            package_power_w=self._package_power(),
+            load_pct=load,
         )
+
+    def _amd_hwmon(self) -> Path | None:
+        for path in sorted(self._drm_path.glob("card*/device/hwmon/hwmon*")):
+            if (path / "power1_cap").exists():
+                return path
+        return None
 
     def get_gpu_info(self) -> GpuInfo:
-        load = 0.0
-        mem_used = 0.0
-        temp = 0.0
-        power = 0.0
-        power_limit = 100
-        clock_offset = 0
+        hwmon = self._amd_hwmon()
+        if hwmon is None:
+            return super().get_gpu_info()
 
-        if self._has_nvidia:
-            try:
-                result = subprocess.run(
-                    [
-                        "nvidia-smi",
-                        "--query-gpu=utilization.gpu,memory.used,temperature.gpu,power.draw,power.limit,clocks.current.graphics,clocks.default_applications.graphics",
-                        "--format=csv,noheader,nounits",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                )
-                if result.returncode == 0:
-                    parts = result.stdout.strip().split(", ")
-                    if len(parts) >= 7:
-                        load = float(parts[0])
-                        mem_used = float(parts[1])
-                        temp = float(parts[2])
-                        power = float(parts[3])
-                        power_limit = int(float(parts[4]) / float(parts[5]) * 100) if float(parts[5]) > 0 else 100
-                        clock_offset = int(float(parts[6]) - float(parts[7]))
-            except Exception:
-                pass
-        elif self._has_amdgpu:
-            try:
-                for card in Path("/sys/class/drm").glob("card*/device"):
-                    if (card / "pp_od_clk_voltage").exists():
-                        load = 50.0
-                        temp = int((card / "hwmon" / "hwmon*" / "temp1_input").read_text().strip()) / 1000.0
-                        break
-            except Exception:
-                pass
-
+        cap = _read_int(hwmon / "power1_cap")
+        default = _read_int(hwmon / "power1_cap_default")
         return GpuInfo(
-            load_pct=load,
-            mem_used_mb=mem_used,
-            temp_c=temp,
-            power_w=power,
-            power_limit_pct=power_limit,
-            clock_offset_mhz=clock_offset,
+            load_pct=float(_read_int(hwmon.parent.parent / "gpu_busy_percent") or 0),
+            mem_used_mb=(_read_int(hwmon.parent.parent / "mem_info_vram_used") or 0) / 2**20,
+            temp_c=(_read_int(hwmon / "temp1_input") or 0) / 1000.0,
+            power_w=(_read_int(hwmon / "power1_average") or 0) / 1_000_000.0,
+            power_limit_pct=round(cap / default * 100) if cap and default else 100,
+            clock_offset_mhz=0,
         )
 
+    def apply_gpu_power_limit(self, limit_pct: int) -> bool:
+        hwmon = self._amd_hwmon()
+        if hwmon is None:
+            return super().apply_gpu_power_limit(limit_pct)
+
+        default = _read_int(hwmon / "power1_cap_default")
+        if not default:
+            return True
+        lowest = _read_int(hwmon / "power1_cap_min") or 0
+        highest = _read_int(hwmon / "power1_cap_max") or default
+        value = min(highest, max(lowest, default * limit_pct // 100))
+        return self._write(hwmon / "power1_cap", value)
+
     def get_battery_info(self) -> BatteryInfo:
-        for bat in self._power_supply_path.glob("BAT*"):
-            try:
-                cap = int((bat / "capacity").read_text().strip())
-                status = (bat / "status").read_text().strip()
-                power_now = int((bat / "power_now").read_text().strip()) / 1_000_000.0
-                energy_full = int((bat / "energy_full").read_text().strip()) / 1_000_000.0
-                return BatteryInfo(
-                    percent=cap,
-                    power_w=power_now if status == "Discharging" else -power_now,
-                    capacity_wh=energy_full,
-                    charging=status == "Charging",
-                )
-            except Exception:
+        for bat in sorted(self._power_supply_path.glob("BAT*")):
+            capacity = _read_int(bat / "capacity")
+            status = _read(bat / "status")
+            if capacity is None or status is None:
                 continue
+
+            # batteries report either energy/power or charge/current with a voltage
+            voltage = (_read_int(bat / "voltage_now") or 0) / 1_000_000.0
+            power = _read_int(bat / "power_now")
+            if power is not None:
+                power_w = power / 1_000_000.0
+            else:
+                power_w = (_read_int(bat / "current_now") or 0) / 1_000_000.0 * voltage
+            energy = _read_int(bat / "energy_full")
+            if energy is not None:
+                capacity_wh = energy / 1_000_000.0
+            else:
+                capacity_wh = (_read_int(bat / "charge_full") or 0) / 1_000_000.0 * voltage
+
+            # "Full" and "Not charging" also mean the charger is connected
+            plugged = status != "Discharging"
+            return BatteryInfo(
+                percent=capacity,
+                power_w=-abs(power_w) if plugged else abs(power_w),
+                capacity_wh=capacity_wh,
+                charging=plugged,
+            )
         return BatteryInfo(percent=100.0, power_w=0.0, capacity_wh=0.0, charging=True)
 
     def get_display_info(self) -> DisplayInfo:
         brightness = 100
-        refresh_rate = 60
         if self._backlight_path:
-            try:
-                max_bright = int((self._backlight_path / "max_brightness").read_text().strip())
-                cur_bright = int((self._backlight_path / "brightness").read_text().strip())
-                brightness = int(cur_bright / max_bright * 100)
-            except Exception:
-                pass
-        return DisplayInfo(brightness_pct=brightness, refresh_rate=refresh_rate)
+            highest = _read_int(self._backlight_path / "max_brightness")
+            current = _read_int(self._backlight_path / "brightness")
+            if highest and current is not None:
+                brightness = round(current / highest * 100)
+        return DisplayInfo(brightness_pct=brightness, refresh_rate=60)
 
-    def get_top_processes(self, limit: int = 5) -> list[dict[str, Any]]:
-        procs = []
-        for proc in psutil.process_iter(["pid", "name", "cpu_percent", "memory_percent"]):
-            try:
-                info = proc.info
-                if info["cpu_percent"] and info["cpu_percent"] > 0.1:
-                    procs.append({
-                        "pid": info["pid"],
-                        "name": info["name"],
-                        "cpu_pct": info["cpu_percent"],
-                        "mem_pct": info["memory_percent"] or 0,
-                    })
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                continue
-        procs.sort(key=lambda x: x["cpu_pct"], reverse=True)
-        return procs[:limit]
-
-    def get_ram_usage_pct(self) -> float:
-        return psutil.virtual_memory().percent
-
-    def get_disk_io_mbps(self) -> float:
-        current = psutil.disk_io_counters()
-        current_time = time.time()
-        if self._last_disk_io and self._last_time:
-            dt = current_time - self._last_time
-            if dt > 0:
-                read_mb = (current.read_bytes - self._last_disk_io.read_bytes) / (1024 * 1024)
-                write_mb = (current.write_bytes - self._last_disk_io.write_bytes) / (1024 * 1024)
-                self._last_disk_io = current
-                self._last_time = current_time
-                return (read_mb + write_mb) / dt
-        self._last_disk_io = current
-        self._last_time = current_time
-        return 0.0
-
-    def get_net_io_mbps(self) -> float:
-        current = psutil.net_io_counters()
-        current_time = time.time()
-        if self._last_net_io and self._last_time:
-            dt = current_time - self._last_time
-            if dt > 0:
-                sent_mb = (current.bytes_sent - self._last_net_io.bytes_sent) / (1024 * 1024)
-                recv_mb = (current.bytes_recv - self._last_net_io.bytes_recv) / (1024 * 1024)
-                self._last_net_io = current
-                return (sent_mb + recv_mb) / dt
-        self._last_net_io = current
-        return 0.0
-
-    def _get_governor_name(self, governor: CpuGovernor) -> str:
-        mapping = {
-            CpuGovernor.POWERSAVE: "powersave",
-            CpuGovernor.BALANCED: "schedutil",
-            CpuGovernor.PERFORMANCE: "performance",
-        }
-        return mapping.get(governor, "schedutil")
+    def _write(self, path: Path, value: object) -> bool:
+        try:
+            path.write_text(str(value))
+            return True
+        except OSError as error:
+            logger.warning(f"Cannot write {path}: {error}")
+            return False
 
     def apply_cpu_governor(self, governor: CpuGovernor) -> bool:
-        gov_name = self._get_governor_name(governor)
-        try:
-            for cpu_dir in self._cpu_path.glob("cpu[0-9]*"):
-                gov_path = cpu_dir / "cpufreq" / "scaling_governor"
-                if gov_path.exists():
-                    gov_path.write_text(gov_name)
-            return True
-        except Exception:
-            return False
+        ok = True
+        for cpufreq in self._policies():
+            path = cpufreq / "scaling_governor"
+            if not path.exists():
+                continue
+            available = (_read(cpufreq / "scaling_available_governors") or "").split()
+            name = next((g for g in GOVERNORS[governor] if g in available), None)
+            if name:
+                ok = self._write(path, name) and ok
+        return ok
 
     def apply_cpu_freq_limits(self, min_ratio: float, max_ratio: float) -> bool:
-        try:
-            for cpu_dir in self._cpu_path.glob("cpu[0-9]*"):
-                cpufreq = cpu_dir / "cpufreq"
-                min_freq = cpufreq / "scaling_min_freq"
-                max_freq = cpufreq / "scaling_max_freq"
-                if min_freq.exists() and max_freq.exists():
-                    cpuinfo_min = int((cpufreq / "cpuinfo_min_freq").read_text().strip())
-                    cpuinfo_max = int((cpufreq / "cpuinfo_max_freq").read_text().strip())
-                    min_freq.write_text(str(int(cpuinfo_min + (cpuinfo_max - cpuinfo_min) * min_ratio)))
-                    max_freq.write_text(str(int(cpuinfo_min + (cpuinfo_max - cpuinfo_min) * max_ratio)))
-            return True
-        except Exception:
-            return False
+        ok = True
+        for cpufreq in self._policies():
+            lowest = _read_int(cpufreq / "cpuinfo_min_freq")
+            highest = _read_int(cpufreq / "cpuinfo_max_freq")
+            current_min = _read_int(cpufreq / "scaling_min_freq")
+            if lowest is None or highest is None or current_min is None:
+                continue
+            new_min = int(lowest + (highest - lowest) * min_ratio)
+            new_max = int(lowest + (highest - lowest) * max_ratio)
+            # the kernel rejects a maximum below the current minimum and the other way round
+            writes = [("scaling_max_freq", new_max), ("scaling_min_freq", new_min)]
+            if new_max < current_min:
+                writes.reverse()
+            for name, value in writes:
+                ok = self._write(cpufreq / name, value) and ok
+        return ok
 
     def apply_cpu_epp(self, epp: int) -> bool:
-        try:
-            for cpu_dir in self._cpu_path.glob("cpu[0-9]*"):
-                epp_path = cpu_dir / "cpufreq" / "energy_performance_preference"
-                if epp_path.exists():
-                    if epp <= 25:
-                        epp_path.write_text("performance")
-                    elif epp <= 50:
-                        epp_path.write_text("balance_performance")
-                    elif epp <= 75:
-                        epp_path.write_text("balance_power")
-                    else:
-                        epp_path.write_text("power")
-            return True
-        except Exception:
-            return False
+        if epp <= 25:
+            preference = "performance"
+        elif epp <= 50:
+            preference = "balance_performance"
+        elif epp <= 75:
+            preference = "balance_power"
+        else:
+            preference = "power"
+
+        ok = True
+        for cpufreq in self._policies():
+            path = cpufreq / "energy_performance_preference"
+            # under the performance governor the kernel locks this file
+            if path.exists() and _read(cpufreq / "scaling_governor") != "performance":
+                ok = self._write(path, preference) and ok
+        return ok
 
     def apply_cpu_no_turbo(self, enabled: bool) -> bool:
-        try:
-            turbo_path = Path("/sys/devices/system/cpu/intel_pstate/no_turbo")
-            if turbo_path.exists():
-                turbo_path.write_text("1" if enabled else "0")
-            return True
-        except Exception:
-            return False
-
-    def apply_gpu_power_limit(self, limit_pct: int) -> bool:
-        if self._has_nvidia:
-            try:
-                subprocess.run(["nvidia-smi", "-pl", str(limit_pct)], check=True, timeout=10)
-                return True
-            except Exception:
-                return False
-        elif self._has_amdgpu:
-            try:
-                for card in Path("/sys/class/drm").glob("card*/device"):
-                    ppod = card / "pp_od_clk_voltage"
-                    if ppod.exists():
-                        content = ppod.read_text()
-                        lines = content.strip().split("\n")
-                        for i, line in enumerate(lines):
-                            if "SCLK" in line or "MCLK" in line:
-                                parts = line.split()
-                                if len(parts) >= 3:
-                                    parts[2] = str(int(parts[2]) * limit_pct // 100)
-                                    lines[i] = " ".join(parts)
-                        ppod.write_text("\n".join(lines))
-                        (card / "pp_od_clk_voltage").write_text("c")
-                return True
-            except Exception:
-                return False
-        return True
-
-    def apply_gpu_clock_offset(self, offset_mhz: int) -> bool:
+        intel = self._cpu_path / "intel_pstate/no_turbo"
+        if intel.exists():
+            return self._write(intel, int(enabled))
+        boost = self._cpu_path / "cpufreq/boost"
+        if boost.exists():
+            return self._write(boost, int(not enabled))
         return True
 
     def apply_display_brightness(self, brightness_pct: int) -> bool:
-        if self._backlight_path:
-            try:
-                max_bright = int((self._backlight_path / "max_brightness").read_text().strip())
-                value = int(max_bright * brightness_pct / 100)
-                (self._backlight_path / "brightness").write_text(str(value))
-                return True
-            except Exception:
-                return False
-        return False
-
-    def apply_display_refresh_rate(self, rate: int) -> bool:
-        return True
-
-    def apply_fan_curve(self, curve: list[tuple[int, int]]) -> bool:
-        return True
+        if not self._backlight_path:
+            return True
+        highest = _read_int(self._backlight_path / "max_brightness")
+        if highest is None:
+            return False
+        value = round(highest * brightness_pct / 100)
+        return self._write(self._backlight_path / "brightness", value)
 
     def manage_background_services(self, disable: list[str]) -> bool:
-        for svc in disable:
+        # services are only stopped, never disabled: a reboot brings everything back
+        for name in disable:
             try:
-                subprocess.run(["systemctl", "stop", svc], check=False, timeout=5)
-                subprocess.run(["systemctl", "disable", svc], check=False, timeout=5)
-            except Exception:
-                pass
+                active = subprocess.run(["systemctl", "is-active", "--quiet", name], timeout=5)
+                if active.returncode != 0:
+                    continue
+                stopped = subprocess.run(["systemctl", "stop", name], timeout=10)
+                if stopped.returncode == 0:
+                    self._stopped_services.append(name)
+            except (OSError, subprocess.SubprocessError):
+                continue
         return True
+
+    def _snapshot_files(self) -> list[Path]:
+        files = [cpufreq / name for cpufreq in self._policies() for name in CPU_FILES]
+        files += [self._cpu_path / "intel_pstate/no_turbo", self._cpu_path / "cpufreq/boost"]
+        hwmon = self._amd_hwmon()
+        if hwmon:
+            files.append(hwmon / "power1_cap")
+        if self._backlight_path:
+            files.append(self._backlight_path / "brightness")
+        return files
 
     def capture_snapshot(self) -> SystemSnapshot:
         cpu = self.get_cpu_info()
         gpu = self.get_gpu_info()
         display = self.get_display_info()
+        values = {str(path): _read(path) for path in self._snapshot_files()}
         return SystemSnapshot(
             timestamp=time.time(),
             cpu_governor=cpu.governor,
@@ -367,25 +305,19 @@ class LinuxPlatform(PlatformInterface):
             brightness_pct=int(display.brightness_pct),
             fan_curve=[],
             enabled_services=[],
+            platform_state={"files": {k: v for k, v in values.items() if v is not None}},
         )
 
-    def validate_stability(self, snapshot: SystemSnapshot) -> tuple[bool, str | None]:
-        time.sleep(2)
-        cpu = self.get_cpu_info()
-        if cpu.temp_c > 90:
-            return False, f"CPU temperature critical: {cpu.temp_c}°C"
-        return True, None
-
     def rollback(self, snapshot: SystemSnapshot) -> bool:
-        try:
-            gov_map = {"powersave": CpuGovernor.POWERSAVE, "performance": CpuGovernor.PERFORMANCE}
-            gov = gov_map.get(snapshot.cpu_governor, CpuGovernor.BALANCED)
-            self.apply_cpu_governor(gov)
-            min_ratio = snapshot.cpu_min_freq_mhz / snapshot.cpu_max_freq_mhz if snapshot.cpu_max_freq_mhz > 0 else 0.3
-            self.apply_cpu_freq_limits(min_ratio, 1.0)
-            self.apply_cpu_epp(snapshot.cpu_epp)
-            self.apply_gpu_power_limit(snapshot.gpu_power_limit_pct)
-            self.apply_display_brightness(snapshot.brightness_pct)
-            return True
-        except Exception:
-            return False
+        """Puts back the exact values that were read, without converting them."""
+        ok = True
+        for name, value in snapshot.platform_state.get("files", {}).items():
+            path = Path(name)
+            if _read(path) != value:
+                ok = self._write(path, value) and ok
+        if self._amd_hwmon() is None:
+            ok = super().apply_gpu_power_limit(snapshot.gpu_power_limit_pct) and ok
+        for service in self._stopped_services:
+            subprocess.run(["systemctl", "start", service], timeout=10, check=False)
+        self._stopped_services.clear()
+        return ok

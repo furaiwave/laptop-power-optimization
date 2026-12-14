@@ -1,11 +1,8 @@
 import pytest
-from unittest.mock import Mock, MagicMock, patch
-import numpy as np
 
 from power_opt.decision import DecisionEngine
-from power_opt.features import FeatureWindow
-from power_opt.types import TelemetrySample, PowerProfile, AppClass, CpuGovernor, PowerSource, Platform
-from power_opt.models.predictor import PowerPredictor, PredictionResult
+from power_opt.types import TelemetrySample, PowerProfile, CpuGovernor, PowerSource, Platform
+from power_opt.models.predictor import PredictionResult
 from power_opt.config import CONFIG
 
 
@@ -157,8 +154,8 @@ def test_pareto_filter(decision_engine):
     ]
 
     pareto = decision_engine._pareto_filter(candidates)
-    assert len(pareto) == 3
-    assert pareto[-1].predicted_power == 30.0
+    # the 30 W candidate is worse than the 25 W one in every respect
+    assert [c.predicted_power for c in pareto] == [10.0, 15.0, 25.0]
 
 
 def test_safety_check(decision_engine, sample_telemetry):

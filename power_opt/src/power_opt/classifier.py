@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import re
-from typing import Any
 from collections import Counter
 
 from power_opt.types import AppClass, TelemetrySample
@@ -27,9 +25,8 @@ COMPILE_PROCESSES = {
     "python", "python3", "pip", "conda", "uv", "poetry",
 }
 
+# launchers are not listed: they idle in the background all day
 GAME_PROCESSES = {
-    "steam", "steamwebhelper", "epicgameslauncher", "goggalaxy",
-    "origin", "ubisoftconnect", "eaapp", "battlenet",
     "cs2", "csgo", "dota2", "valorant", "leagueoflegends",
     "cyberpunk2077", "witcher3", "rdr2", "gta5", "warzone",
     "fortnite", "apex", "overwatch", "minecraft", "javaw",
@@ -44,7 +41,6 @@ def classify_app_class(sample: TelemetrySample) -> AppClass:
     gpu_load = sample.gpu_load_pct
 
     process_names = {p["name"].lower().replace(".exe", "") for p in sample.top_processes}
-    top_proc = sample.top_processes[0]["name"].lower().replace(".exe", "") if sample.top_processes else ""
 
     scores = Counter()
 

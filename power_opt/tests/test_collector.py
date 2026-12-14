@@ -1,5 +1,5 @@
 import pytest
-from unittest.mock import Mock, MagicMock, patch
+from unittest.mock import Mock, patch
 import time
 
 from power_opt.collector import TelemetryCollector, CollectorConfig
@@ -8,6 +8,8 @@ from power_opt.types import TelemetrySample, Platform, PowerSource
 
 
 class MockPlatform:
+    platform = Platform.LINUX
+
     def get_cpu_info(self):
         mock_cpu = Mock()
         mock_cpu.current_freq_mhz = 2000.0

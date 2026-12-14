@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-import tomli
+import tomllib
 from pathlib import Path
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Any
 
 
@@ -27,6 +27,7 @@ class SafetyConfig:
     max_freq_change_ratio: float = 0.3
     validation_duration_sec: float = 2.0
     max_consecutive_failures: int = 3
+    min_profile_duration_sec: float = 30.0
 
 
 @dataclass(slots=True)
@@ -67,17 +68,68 @@ class MLConfig:
     min_episodes_for_training: int = 500
     feature_window_size: int = 10
     exploration_rate: float = 0.3
+    # apply random profiles with probability exploration_rate to collect varied training data
+    explore_random: bool = False
     confidence_threshold: float = 0.6
 
 
 @dataclass(slots=True)
 class ProfileConfig:
-    balanced: dict[str, Any] = field(default_factory=dict)
-    power_saver: dict[str, Any] = field(default_factory=dict)
-    performance: dict[str, Any] = field(default_factory=dict)
-    cool: dict[str, Any] = field(default_factory=dict)
-    video: dict[str, Any] = field(default_factory=dict)
-    compile: dict[str, Any] = field(default_factory=dict)
+    balanced: dict[str, Any] = field(
+        default_factory=lambda: {
+            "cpu_governor": "balanced",
+            "cpu_epp": 50,
+            "gpu_power_limit": 80,
+            "brightness": 70,
+            "refresh_rate": 60,
+        }
+    )
+    power_saver: dict[str, Any] = field(
+        default_factory=lambda: {
+            "cpu_governor": "powersave",
+            "cpu_epp": 100,
+            "gpu_power_limit": 50,
+            "brightness": 30,
+            "refresh_rate": 60,
+        }
+    )
+    performance: dict[str, Any] = field(
+        default_factory=lambda: {
+            "cpu_governor": "performance",
+            "cpu_epp": 0,
+            "gpu_power_limit": 100,
+            "brightness": 100,
+            "refresh_rate": 144,
+        }
+    )
+    cool: dict[str, Any] = field(
+        default_factory=lambda: {
+            "cpu_governor": "powersave",
+            "cpu_epp": 100,
+            "max_freq_ratio": 0.8,
+            "gpu_power_limit": 60,
+            "brightness": 40,
+            "refresh_rate": 60,
+        }
+    )
+    video: dict[str, Any] = field(
+        default_factory=lambda: {
+            "cpu_governor": "balanced",
+            "cpu_epp": 50,
+            "gpu_power_limit": 70,
+            "brightness": 60,
+            "refresh_rate": 60,
+        }
+    )
+    compile: dict[str, Any] = field(
+        default_factory=lambda: {
+            "cpu_governor": "performance",
+            "cpu_epp": 0,
+            "gpu_power_limit": 50,
+            "brightness": 50,
+            "refresh_rate": 60,
+        }
+    )
 
 
 @dataclass(slots=True)
@@ -99,14 +151,18 @@ def load_config(path: str | Path = "config.toml") -> Config:
         return Config()
 
     with open(path, "rb") as f:
-        data = tomli.load(f)
+        data = tomllib.load(f)
 
     cfg = Config()
 
     if "daemon" in data:
         cfg.daemon = DaemonConfig(**data["daemon"])
+        # older config files keep this under [daemon]
+        cfg.safety.min_profile_duration_sec = cfg.daemon.min_profile_duration_sec
     if "safety" in data:
-        cfg.safety = SafetyConfig(**data["safety"])
+        cfg.safety = SafetyConfig(
+            **{"min_profile_duration_sec": cfg.daemon.min_profile_duration_sec, **data["safety"]}
+        )
     if "cpu" in data:
         cfg.cpu = CPUConfig(**data["cpu"])
     if "gpu" in data:
@@ -126,3 +182,9 @@ def load_config(path: str | Path = "config.toml") -> Config:
 
 
 CONFIG = load_config()
+
+
+def use_config(cfg: Config) -> None:
+    """Make cfg the global one. Updated in place because modules hold a reference to CONFIG."""
+    for item in fields(Config):
+        setattr(CONFIG, item.name, getattr(cfg, item.name))

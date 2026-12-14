@@ -1,9 +1,9 @@
 import pytest
-from unittest.mock import Mock, MagicMock, patch
+from unittest.mock import patch
 import time
 
 from power_opt.actuator import Actuator
-from power_opt.types import PowerProfile, ApplyResult, ApplyStatus, SystemSnapshot, CpuGovernor
+from power_opt.types import PowerProfile, ApplyStatus, SystemSnapshot, CpuGovernor
 from power_opt.config import SafetyConfig
 
 

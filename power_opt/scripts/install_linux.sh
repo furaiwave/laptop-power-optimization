@@ -1,38 +1,31 @@
 #!/bin/bash
+# Run from the power_opt directory as a normal user; sudo is asked for where needed.
 set -e
 
 echo "Installing PowerOpt dependencies..."
 
-# System dependencies
+# System dependencies (sensors are optional; nvidia-smi comes with the NVIDIA driver)
 if command -v apt-get &> /dev/null; then
     sudo apt-get update
-    sudo apt-get install -y python3.11 python3.11-venv python3-pip \
-        lm-sensors cpupower nvidia-smi \
-        sqlite3
+    sudo apt-get install -y python3 python3-venv python3-pip lm-sensors
 elif command -v dnf &> /dev/null; then
-    sudo dnf install -y python3.11 python3.11-venv python3-pip \
-        lm_sensors cpupower nvidia-smi \
-        sqlite
+    sudo dnf install -y python3 python3-pip lm_sensors
 elif command -v pacman &> /dev/null; then
-    sudo pacman -S --needed python python-virtualenv pip \
-        lm_sensors cpupower nvidia-utils \
-        sqlite
+    sudo pacman -S --needed python python-pip lm_sensors
 fi
 
-# Python environment
-python3.11 -m venv .venv
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || {
+    echo "Python 3.11 or newer is required" >&2
+    exit 1
+}
+
+python3 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
 pip install -e ".[dev]"
 
-# Permissions for power management
-sudo usermod -a -G video $USER
-sudo setcap cap_sys_admin,cap_sys_resource,cap_dac_override+ep $(which python3.11)
-
-# Sensors detection
-sudo sensors-detect --auto
-
 echo "Installation complete!"
-echo "Activate environment: source .venv/bin/activate"
-echo "Run daemon: power-opt start --foreground"
-echo "Install service: power-opt install-service"
+echo "Changing power settings needs root:"
+echo "  sudo .venv/bin/power-opt start"
+echo "Install as a service:"
+echo "  sudo .venv/bin/power-opt install-service"

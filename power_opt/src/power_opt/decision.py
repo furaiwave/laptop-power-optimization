@@ -5,9 +5,7 @@ import time
 import logging
 from typing import Any
 from dataclasses import dataclass
-from pathlib import Path
 
-import numpy as np
 
 from power_opt.types import (
     PowerProfile,
@@ -30,6 +28,24 @@ class CandidateProfile:
     predicted_perf: float
     predicted_temp: float
     confidence: float
+
+
+PROFILE_NAMES = ("balanced", "power_saver", "performance", "cool", "video", "compile")
+
+
+def profile_from_config(name: str) -> PowerProfile:
+    cfg = getattr(CONFIG.profiles, name, {})
+    return PowerProfile(
+        governor=CpuGovernor(cfg.get("cpu_governor", "balanced")),
+        epp=cfg.get("cpu_epp", 50),
+        min_freq_ratio=cfg.get("min_freq_ratio", 0.3),
+        max_freq_ratio=cfg.get("max_freq_ratio", 1.0),
+        no_turbo=cfg.get("no_turbo", False),
+        gpu_power_limit_pct=cfg.get("gpu_power_limit", 80),
+        gpu_clock_offset_mhz=cfg.get("gpu_clock_offset", 0),
+        brightness_pct=cfg.get("brightness", 70),
+        refresh_rate=cfg.get("refresh_rate", 60),
+    )
 
 
 class DecisionEngine:
@@ -57,14 +73,16 @@ class DecisionEngine:
 
         self._last_decision_time = time.time()
 
-        if self.predictor and self.predictor.is_ready() and random.random() > self._exploration_rate:
+        if self.predictor and self.predictor.is_ready and random.random() > self._exploration_rate:
             profile = self._ml_decide(user_policy)
+        elif CONFIG.ml.explore_random and random.random() < self._exploration_rate:
+            profile = random.choice(self._all_candidates())
         else:
             profile = self._heuristic_decide()
 
         if profile and not self._is_safe(profile):
-            logger.warning("Selected profile failed safety check, using fallback")
-            profile = self._fallback_profile()
+            logger.debug("Selected profile is outside the safety limits, limiting it")
+            profile = self._make_safe(profile)
 
         self._last_profile = profile
         return profile
@@ -129,43 +147,32 @@ class DecisionEngine:
                 return self._profile_from_config("balanced")
 
     def _profile_from_config(self, name: str) -> PowerProfile:
-        cfg = getattr(CONFIG.profiles, name, {})
-        return PowerProfile(
-            governor=CpuGovernor(cfg.get("cpu_governor", "balanced")),
-            epp=cfg.get("cpu_epp", 50),
-            min_freq_ratio=cfg.get("min_freq_ratio", 0.3),
-            max_freq_ratio=cfg.get("max_freq_ratio", 1.0),
-            no_turbo=cfg.get("no_turbo", False),
-            gpu_power_limit_pct=cfg.get("gpu_power_limit", 80),
-            gpu_clock_offset_mhz=cfg.get("gpu_clock_offset", 0),
-            brightness_pct=cfg.get("brightness", 70),
-            refresh_rate=cfg.get("refresh_rate", 60),
-        )
+        return profile_from_config(name)
 
-    def _fallback_profile(self) -> PowerProfile:
-        return self._profile_from_config("balanced")
+    def _all_candidates(self) -> list[PowerProfile]:
+        return [
+            PowerProfile(
+                governor=CpuGovernor(gov),
+                epp=epp,
+                min_freq_ratio=CONFIG.cpu.min_freq_ratio,
+                max_freq_ratio=CONFIG.cpu.max_freq_ratio,
+                no_turbo=False,
+                gpu_power_limit_pct=gpu_limit,
+                gpu_clock_offset_mhz=0,
+                brightness_pct=brightness,
+                refresh_rate=refresh,
+            )
+            for gov in CONFIG.cpu.governors
+            for epp in CONFIG.cpu.epp_values
+            for gpu_limit in CONFIG.gpu.power_limit_pcts
+            for brightness in CONFIG.display.brightness_levels
+            for refresh in CONFIG.display.refresh_rates
+        ]
 
     def _generate_candidates(self) -> list[PowerProfile]:
-        candidates = []
-
-        for gov in CONFIG.cpu.governors:
-            for epp in CONFIG.cpu.epp_values:
-                for gpu_limit in CONFIG.gpu.power_limit_pcts:
-                    for brightness in CONFIG.display.brightness_levels:
-                        for refresh in CONFIG.display.refresh_rates:
-                            candidates.append(PowerProfile(
-                                governor=CpuGovernor(gov),
-                                epp=epp,
-                                min_freq_ratio=CONFIG.cpu.min_freq_ratio,
-                                max_freq_ratio=CONFIG.cpu.max_freq_ratio,
-                                no_turbo=False,
-                                gpu_power_limit_pct=gpu_limit,
-                                gpu_clock_offset_mhz=0,
-                                brightness_pct=brightness,
-                                refresh_rate=refresh,
-                            ))
-
-        return candidates[:100]
+        candidates = self._all_candidates()
+        # a random subset: the first hundred would all be the same governor and EPP
+        return random.sample(candidates, min(100, len(candidates)))
 
     def _pareto_filter(self, candidates: list[CandidateProfile]) -> list[CandidateProfile]:
         pareto = []
@@ -218,6 +225,20 @@ class DecisionEngine:
                 return False
 
         return True
+
+    def _make_safe(self, profile: PowerProfile) -> PowerProfile:
+        """Limit only what is unsafe right now and keep the rest of the choice."""
+        latest = self.feature_window.samples[-1]
+        changes: dict[str, Any] = {}
+        if latest.cpu_temp_c > CONFIG.safety.cpu_temp_warn_c:
+            if profile.governor == CpuGovernor.PERFORMANCE:
+                changes["governor"] = CpuGovernor.BALANCED
+            changes["max_freq_ratio"] = min(profile.max_freq_ratio, 0.8)
+        if latest.gpu_temp_c > CONFIG.safety.gpu_temp_warn_c:
+            changes["gpu_power_limit_pct"] = min(profile.gpu_power_limit_pct, 80)
+        if latest.power_source.value == "battery":
+            changes["brightness_pct"] = min(profile.brightness_pct, 80)
+        return profile.model_copy(update=changes)
 
     def set_exploration_rate(self, rate: float) -> None:
         self._exploration_rate = max(0.0, min(1.0, rate))

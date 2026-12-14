@@ -10,6 +10,9 @@
 
 ## Safety Layers
 
+> Not implemented yet, although described below: the battery drain limit, the 30% frequency step limiter,
+> and the post-apply checks other than CPU temperature.
+
 ### Layer 1: Configuration Validation
 - Pydantic models enforce ranges on all parameters
 - Profile generation respects min/max bounds
@@ -36,7 +39,7 @@ Triggers:
 - Validation failure
 - Temperature > threshold (90°C CPU, 85°C GPU)
 - Application returns failure
-- Consecutive failures > 3
+- After 3 failures in a row nothing more is applied until the daemon restarts
 
 Rollback restores:
 - CPU governor, frequency limits, EPP
@@ -115,8 +118,8 @@ mock_platform.apply_cpu_governor = lambda x: (_ for _ in ()).throw(Exception("WM
 ## Deployment Safety
 
 ### Installation
-- Linux: `cap_sys_admin`, `cap_sys_resource`, `cap_dac_override` only
-- Windows: Service as `LocalSystem` with `SeSystemEnvironmentPrivilege`
+- Linux: the systemd service runs as root
+- Windows: scheduled task of the installing user with highest privileges
 - No kernel modules, no signed drivers required
 
 ### Uninstallation
@@ -128,14 +131,13 @@ rm /etc/systemd/system/power-opt.service
 systemctl daemon-reload
 
 # Windows
-sc stop PowerOpt
-sc delete PowerOpt
+Unregister-ScheduledTask -TaskName PowerOpt
 ```
 
 ### Rollback Procedure
 1. `power-opt rollback` - immediate restore
-2. `systemctl stop power-opt` / `sc stop PowerOpt` - stop daemon
-3. OS power settings restored automatically
+2. `systemctl stop power-opt` / `Stop-ScheduledTask -TaskName PowerOpt` - stop daemon
+3. Stopping the daemon leaves the last profile in place; use `power-opt rollback` or the OS settings
 
 ## Monitoring & Alerting
 
@@ -155,7 +157,7 @@ sc delete PowerOpt
 ### Health Check Endpoint
 ```bash
 power-opt status
-# Returns JSON with all safety-relevant state
+# Prints counters and whether a model is loaded
 ```
 
 ## Incident Response

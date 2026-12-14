@@ -1,7 +1,6 @@
 [daemon]
 collect_interval_sec = 3
 decision_interval_sec = 30
-min_profile_duration_sec = 30
 log_level = "INFO"
 db_path = "power_opt.db"
 model_dir = "models"
@@ -16,6 +15,7 @@ min_brightness_pct = 10
 max_freq_change_ratio = 0.3
 validation_duration_sec = 2
 max_consecutive_failures = 3
+min_profile_duration_sec = 30
 
 [cpu]
 governors = ["powersave", "balanced", "performance"]
@@ -50,12 +50,14 @@ retrain_interval_hours = 24
 min_episodes_for_training = 500
 feature_window_size = 10
 exploration_rate = 0.3
+# true: apply random profiles with that probability to collect varied training data
+explore_random = false
 confidence_threshold = 0.6
 
 [profiles]
 balanced = {cpu_governor = "balanced", cpu_epp = 50, gpu_power_limit = 80, brightness = 70, refresh_rate = 60}
 power_saver = {cpu_governor = "powersave", cpu_epp = 100, gpu_power_limit = 50, brightness = 30, refresh_rate = 60}
 performance = {cpu_governor = "performance", cpu_epp = 0, gpu_power_limit = 100, brightness = 100, refresh_rate = 144}
-cool = {cpu_governor = "powersave", cpu_epp = 100, gpu_power_limit = 60, brightness = 40, refresh_rate = 60}
+cool = {cpu_governor = "powersave", cpu_epp = 100, max_freq_ratio = 0.8, gpu_power_limit = 60, brightness = 40, refresh_rate = 60}
 video = {cpu_governor = "balanced", cpu_epp = 50, gpu_power_limit = 70, brightness = 60, refresh_rate = 60}
 compile = {cpu_governor = "performance", cpu_epp = 0, gpu_power_limit = 50, brightness = 50, refresh_rate = 60}

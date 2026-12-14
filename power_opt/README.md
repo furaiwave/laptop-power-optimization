@@ -21,12 +21,11 @@ cd power-opt
 chmod +x scripts/install_linux.sh
 ./scripts/install_linux.sh
 
-# Activate and run
-source .venv/bin/activate
-power-opt start --foreground
+# Run (changing power settings needs root)
+sudo .venv/bin/power-opt start
 
 # Or install as service
-power-opt install-service
+sudo .venv/bin/power-opt install-service
 sudo systemctl start power-opt
 ```
 
@@ -39,17 +38,17 @@ cd power-opt
 
 # Activate and run
 .\.venv\Scripts\Activate.ps1
-power-opt start --foreground
+power-opt start
 
-# Install as service (Admin)
+# Start automatically at logon (Admin, uses the Task Scheduler)
 .\scripts\install_windows.ps1 -InstallService
 ```
 
 ## Usage
 
 ```bash
-# Start daemon
-power-opt start [--config config.toml] [--foreground]
+# Run the daemon until Ctrl+C
+power-opt start [--config config.toml]
 
 # Check status
 power-opt status
@@ -63,7 +62,7 @@ power-opt benchmark --scenarios office,video,compile,idle --duration 300
 # Apply profile manually
 power-opt apply balanced|power_saver|performance|cool|video|compile
 
-# Rollback to safe defaults
+# Restore the settings from before the last applied profile
 power-opt rollback
 ```
 
@@ -120,7 +119,8 @@ retrain_interval_hours = 24
 
 ## Model Training
 
-1. **Cold start** (first 2-3 days): Heuristic rules + random exploration
+1. **Cold start** (first 2-3 days): heuristic rules. Set `ml.explore_random = true` to also try random
+   profiles (more varied training data, but brightness and performance will change unexpectedly)
 2. **Data collection**: Episodes logged with (context, profile, outcomes)
 3. **Training**: 3 LightGBM regressors (power, performance, temperature)
 4. **Inference**: Predict outcomes for candidate profiles → Pareto filter → policy select
@@ -130,17 +130,17 @@ retrain_interval_hours = 24
 
 - All changes wrapped in transaction with full rollback
 - Hard limits: CPU < 90°C, GPU < 85°C, brightness ≥ 10%
-- Max frequency change per step: 30%
 - Minimum profile duration: 30 seconds
-- Consecutive failure limit: 3 → fallback to OS default
+- Consecutive failure limit: 3 → the previous settings are restored and nothing more is applied until restart
 
 ## Benchmarking
 
 ```bash
-power-opt benchmark --scenarios office,video,compile,idle,game --duration 300
+power-opt benchmark --scenarios office,video,compile,idle --duration 300
 ```
 
-Compares against baselines: OS defaults, TLP/ThrottleStop, manual profiles.
+Measures the machine as it is while each scenario runs; `compile` needs `make`, the others expect you to do
+the activity yourself.
 
 ## Requirements
 
@@ -148,6 +148,12 @@ Compares against baselines: OS defaults, TLP/ThrottleStop, manual profiles.
 - Linux: `lm-sensors`, `cpupower`, `nvidia-smi` (optional)
 - Windows: WMI access, `powercfg`, `nvidia-smi` (optional)
 - Admin/root for power management
+
+## Platform limits
+
+- Refresh rate, fan curve and GPU clock offset are part of a profile but are not applied yet
+- Windows: no CPU package power counter; CPU temperature needs administrator rights and firmware support
+- GPU power limits are skipped on GPUs that do not allow changing them (most laptops)
 
 ## License
 

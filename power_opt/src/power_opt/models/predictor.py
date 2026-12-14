@@ -5,12 +5,10 @@ import numpy as np
 import logging
 from pathlib import Path
 from dataclasses import dataclass
-from typing import Any
 
 import lightgbm as lgb
 
 from power_opt.types import PowerProfile
-from power_opt.config import CONFIG
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +30,8 @@ class PowerPredictor:
         self.model_perf: lgb.Booster | None = None
         self.model_temp: lgb.Booster | None = None
         self.feature_names: list[str] = []
+        # how well the models explained held-out data when they were trained (R², 0..1)
+        self.confidence = 0.0
         self._is_ready = False
 
     def load(self) -> bool:
@@ -48,7 +48,11 @@ class PowerPredictor:
             self.model_power = lgb.Booster(model_file=str(power_path))
             self.model_perf = lgb.Booster(model_file=str(perf_path))
             self.model_temp = lgb.Booster(model_file=str(temp_path))
-            self.feature_names = joblib.load(names_path)
+            meta = joblib.load(names_path)
+            if isinstance(meta, dict):
+                self.feature_names, self.confidence = meta["names"], meta["confidence"]
+            else:  # saved by an older version
+                self.feature_names, self.confidence = meta, 0.0
             self._is_ready = True
             logger.info(f"Models loaded: {len(self.feature_names)} features")
             return True
@@ -62,8 +66,10 @@ class PowerPredictor:
         self.model_power.save_model(str(self.model_dir / "model_power.txt"))
         self.model_perf.save_model(str(self.model_dir / "model_perf.txt"))
         self.model_temp.save_model(str(self.model_dir / "model_temp.txt"))
-        import joblib
-        joblib.dump(self.feature_names, self.model_dir / "feature_names.joblib")
+        joblib.dump(
+            {"names": self.feature_names, "confidence": self.confidence},
+            self.model_dir / "feature_names.joblib",
+        )
         logger.info("Models saved")
 
     @property
@@ -92,7 +98,7 @@ class PowerPredictor:
             perf = max(0.0, min(1.0, perf))
             temp = max(0.0, temp)
 
-            confidence = self._estimate_confidence(full_features)
+            confidence = self.confidence
 
             return PredictionResult(
                 power_w=power,
@@ -117,16 +123,6 @@ class PowerPredictor:
             profile.brightness_pct / 100.0,
             profile.refresh_rate / 144.0,
         ], dtype=np.float32)
-
-    def _estimate_confidence(self, features: np.ndarray) -> float:
-        try:
-            if hasattr(self.model_power, "predict_contrib"):
-                contrib = self.model_power.predict_contrib(features)
-                variance = np.var(contrib)
-                return float(1.0 / (1.0 + variance))
-        except Exception:
-            pass
-        return 0.5
 
     def get_feature_importance(self) -> dict[str, float]:
         if not self._is_ready:

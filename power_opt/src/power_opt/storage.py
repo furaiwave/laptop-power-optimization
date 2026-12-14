@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 from contextlib import contextmanager
 
-from power_opt.types import TelemetrySample, PowerProfile, EpisodeLog
+from power_opt.types import TelemetrySample, PowerProfile, EpisodeLog, Platform, PowerSource
 
 
 SCHEMA = """
@@ -212,6 +212,8 @@ class Storage:
                 top_processes=json.loads(row["top_processes"]),
                 brightness_pct=row["brightness_pct"],
                 refresh_rate=row["refresh_rate"],
+                platform=Platform(row["platform"]),
+                power_source=PowerSource(row["power_source"]),
             )
             samples.append(sample)
         return samples

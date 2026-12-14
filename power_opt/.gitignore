@@ -1,0 +1,10 @@
+__pycache__/
+*.egg-info/
+.venv/
+
+# created by the daemon in its working directory
+/*.db
+/*.db-shm
+/*.db-wal
+/models/
+/previous_settings.json

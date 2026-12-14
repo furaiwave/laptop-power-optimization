@@ -3,7 +3,6 @@ from __future__ import annotations
 import time
 import numpy as np
 from collections import deque
-from typing import Any
 from dataclasses import dataclass, field
 
 from power_opt.types import TelemetrySample, AppClass
@@ -28,7 +27,8 @@ class FeatureWindow:
         if not self.samples:
             return {}
 
-        latest = self.samples[-1]
+        samples = list(self.samples)  # the collector thread keeps adding
+        latest = samples[-1]
         features = {}
 
         features["cpu_load"] = latest.cpu_load_pct
@@ -48,18 +48,23 @@ class FeatureWindow:
         features["brightness"] = latest.brightness_pct / 100.0
         features["refresh_rate"] = latest.refresh_rate / 144.0
 
-        if len(self.samples) >= 3:
-            cpu_loads = [s.cpu_load_pct for s in self.samples]
-            cpu_temps = [s.cpu_temp_c for s in self.samples]
-            battery_pcts = [s.battery_pct for s in self.samples]
+        if len(samples) >= 3:
+            cpu_loads = [s.cpu_load_pct for s in samples]
+            cpu_temps = [s.cpu_temp_c for s in samples]
+            battery_pcts = [s.battery_pct for s in samples]
             freq_ratios = [
                 s.cpu_freq_current_mhz / s.cpu_freq_max_mhz
-                for s in self.samples if s.cpu_freq_max_mhz > 0
+                for s in samples if s.cpu_freq_max_mhz > 0
             ]
 
             features["cpu_load_ewma"] = self._ewma(cpu_loads, 0.3)
             features["cpu_temp_slope"] = self._slope(cpu_temps)
-            features["battery_drain_rate"] = -self._slope(battery_pcts) * 3600
+            # slope is per sample; turn it into percent per hour
+            span = samples[-1].timestamp - samples[0].timestamp
+            step = span / (len(samples) - 1)
+            if step <= 0:
+                step = CONFIG.daemon.collect_interval_sec
+            features["battery_drain_rate"] = -self._slope(battery_pcts) / step * 3600
             features["freq_stability"] = 1.0 - np.std(freq_ratios) if freq_ratios else 0.5
         else:
             features["cpu_load_ewma"] = latest.cpu_load_pct
